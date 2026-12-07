@@ -291,16 +291,8 @@ fn flat(head: bool) -> View {
 }
 
 pub fn head(app: &mut App, p: &Painter, r: Rect, acc: &Account) {
-    if !app.store.settings().skin_3d {
-        let tex = app.avatar_of(p.ctx(), acc);
-        crate::common::picture(p, r, crate::kit::R_SM.into(), tex, [8, 8], Color32::WHITE);
-        return;
-    }
-
-    let skin = app.skin_of(p.ctx(), acc);
-    let t = app.skin_clock(p.ctx());
-    let view = View { yaw: 0.45 + (t * 0.7).sin() * 0.35, pitch: 0.22, head: true, swing: 0.0, flat: false };
-    paint(p, r, &skin, &view);
+    let tex = app.avatar_of(p.ctx(), acc);
+    crate::common::picture(p, r, crate::kit::R_SM.into(), tex, [8, 8], Color32::WHITE);
 }
 
 pub fn body(app: &mut App, p: &Painter, r: Rect, acc: &Account, drag: f32) {

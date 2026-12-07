@@ -13,16 +13,24 @@ type Run = Box<dyn FnOnce(&mut App)>;
 pub enum Item {
     Label(String),
     Sep,
-    Entry { icon: &'static str, text: String, sub: String, danger: bool, run: Option<Run> },
+    Entry { icon: &'static str, pic: Option<egui::TextureId>, text: String, sub: String, danger: bool, run: Option<Run> },
 }
 
 impl Item {
     pub fn entry(icon: &'static str, text: &str, sub: &str, run: impl FnOnce(&mut App) + 'static) -> Item {
-        Item::Entry { icon, text: text.to_string(), sub: sub.to_string(), danger: false, run: Some(Box::new(run)) }
+        Item::Entry { icon, pic: None, text: text.to_string(), sub: sub.to_string(), danger: false, run: Some(Box::new(run)) }
+    }
+
+    pub fn with_pic(mut self, tex: egui::TextureId) -> Item {
+        if let Item::Entry { pic, .. } = &mut self {
+            *pic = Some(tex);
+        }
+
+        self
     }
 
     pub fn danger(icon: &'static str, text: &str, run: impl FnOnce(&mut App) + 'static) -> Item {
-        Item::Entry { icon, text: text.to_string(), sub: String::new(), danger: true, run: Some(Box::new(run)) }
+        Item::Entry { icon, pic: None, text: text.to_string(), sub: String::new(), danger: true, run: Some(Box::new(run)) }
     }
 
     fn height(&self) -> f32 {
@@ -80,8 +88,8 @@ fn place(ctx: &egui::Context, m: &Menu, size: egui::Vec2) -> Rect {
 }
 
 fn entry(ui: &egui::Ui, r: Rect, idx: usize, item: &Item) -> bool {
-    let (icon, text, sub, danger) = match item {
-        Item::Entry { icon, text, sub, danger, .. } => (*icon, text, sub, *danger),
+    let (icon, pic, text, sub, danger) = match item {
+        Item::Entry { icon, pic, text, sub, danger, .. } => (*icon, *pic, text, sub, *danger),
         _ => return false,
     };
 
@@ -96,7 +104,11 @@ fn entry(ui: &egui::Ui, r: Rect, idx: usize, item: &Item) -> bool {
         false => (TEXT, MUTED),
     };
     let mid = r.center().y;
-    kit::icon(p, icon, pos2(r.left() + 9.0 + 7.0, mid), 14.0, ic);
+    let at = pos2(r.left() + 9.0 + 7.0, mid);
+    match pic {
+        Some(tex) => crate::common::picture(p, Rect::from_center_size(at, vec2(16.0, 16.0)), egui::CornerRadius::same(3), tex, [8, 8], egui::Color32::WHITE),
+        None => kit::icon(p, icon, at, 14.0, ic),
+    }
     kit::text_mid(p, r.left() + 32.0, mid, text, &st(13.0, 400, fg));
     if !sub.is_empty() {
         let s = st(11.5, 400, DIM);

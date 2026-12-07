@@ -186,13 +186,15 @@ pub fn account_menu(app: &mut App, anchor: Rect) {
     let current = app.store.account().map(|a| a.id);
     let mut items = vec![Item::Label("Accounts".to_string())];
 
-    for a in app.store.accounts() {
+    let ctx = backend::ctx();
+    for a in app.store.accounts().to_vec() {
         let tick = match current.as_deref() == Some(a.id.as_str()) {
             true => "Active",
             false => "",
         };
+        let face = app.avatar_of(&ctx, &a);
         let id = a.id.clone();
-        items.push(Item::entry("user", &a.name, tick, move |_: &mut App| select(&id)));
+        items.push(Item::entry("user", &a.name, tick, move |_: &mut App| select(&id)).with_pic(face));
     }
 
     items.push(Item::Sep);
@@ -202,8 +204,7 @@ pub fn account_menu(app: &mut App, anchor: Rect) {
     }
 
     items.push(Item::entry("sliders", "Manage accounts", "", |app: &mut App| {
-        let ctx = backend::ctx();
-        views::go(app, &ctx, View::Settings);
+        views::go(app, &backend::ctx(), View::Settings);
     }));
 
     app.open_menu(anchor, items, false);
