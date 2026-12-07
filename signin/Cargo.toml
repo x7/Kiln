@@ -1,0 +1,9 @@
+[package]
+name = "kiln-signin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tao = "0.34"
+wry = "0.53"

@@ -1,0 +1,21 @@
+[package]
+name = "kiln"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kiln-core = { path = "../core" }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.32"
+fastrand = "2"
+glow = "0.16"
+memmap2 = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+indexmap = "2"
+open = "5"
+resvg = { version = "0.45", default-features = false }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "process", "rt-multi-thread", "sync", "time", "macros"] }
