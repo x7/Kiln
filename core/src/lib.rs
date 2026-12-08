@@ -18,6 +18,7 @@ pub mod paths;
 pub mod ping;
 pub mod rules;
 pub mod settings;
+pub mod skins;
 pub mod store;
 pub mod textures;
 pub mod version;

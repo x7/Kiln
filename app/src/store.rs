@@ -124,6 +124,13 @@ impl App {
 
             app.load_versions(false, true);
         });
+
+        backend::call(backend::default_skins(), |app, fresh| {
+            if fresh {
+                app.avatars.clear();
+                app.skins.clear();
+            }
+        });
     }
 
     pub fn load_versions(&mut self, force: bool, report: bool) {

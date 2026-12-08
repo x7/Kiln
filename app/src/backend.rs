@@ -320,8 +320,12 @@ pub async fn msa_finish(client: String, wait: MsaWait, cancel: Arc<AtomicBool>, 
     Ok(acc)
 }
 
-pub fn skin_file(uuid: &str) -> std::path::PathBuf {
-    msa::skin_path(&launcher(), uuid)
+pub fn skin_file(acc: &Account) -> std::path::PathBuf {
+    kiln_core::skins::file_for(&launcher(), acc)
+}
+
+pub async fn default_skins() -> bool {
+    tokio::task::spawn_blocking(|| kiln_core::skins::extract_defaults(&launcher())).await.unwrap_or(false)
 }
 
 pub fn install_instance(id: &str) -> Res<()> {

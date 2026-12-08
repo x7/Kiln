@@ -45,7 +45,7 @@ fn hex(px: impl Iterator<Item = [u8; 4]>) -> String {
 }
 
 fn head(l: &Launcher, a: &Account) -> String {
-    let face = pixel::face_of(&kiln_core::msa::skin_path(l, &a.uuid), a);
+    let face = pixel::face_of(&kiln_core::skins::file_for(l, a), a);
 
     hex(face.pixels.iter().map(|c| c.to_srgba_unmultiplied()))
 }

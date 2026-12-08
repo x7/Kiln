@@ -119,12 +119,7 @@ fn skin_image(path: &std::path::Path) -> Option<image::RgbaImage> {
 }
 
 pub fn face_of(path: &std::path::Path, acc: &kiln_core::account::Account) -> egui::ColorImage {
-    let img = match acc.skin.is_empty() {
-        true => None,
-        false => skin_image(path),
-    };
-
-    match img {
+    match skin_image(path) {
         Some(i) => region(&i, FRONT),
         None => avatar(&acc.name),
     }

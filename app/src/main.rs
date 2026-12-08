@@ -122,29 +122,13 @@ impl App {
         app
     }
 
-    pub fn avatar(&mut self, ctx: &egui::Context, name: &str) -> egui::TextureId {
-        if let Some(t) = self.avatars.get(name) {
-            return t.id();
-        }
-
-        let tex = ctx.load_texture(format!("avatar-{name}"), pixel::avatar(name), TextureOptions::NEAREST);
-        let id = tex.id();
-        self.avatars.insert(name.to_string(), tex);
-
-        id
-    }
-
     pub fn avatar_of(&mut self, ctx: &egui::Context, acc: &kiln_core::account::Account) -> egui::TextureId {
-        if acc.skin.is_empty() {
-            return self.avatar(ctx, &acc.name);
-        }
-
-        let key = format!("skin-{}", acc.uuid);
+        let key = format!("skin-{}-{}", acc.uuid, acc.skin);
         if let Some(t) = self.avatars.get(&key) {
             return t.id();
         }
 
-        let img = pixel::face_of(&backend::skin_file(&acc.uuid), acc);
+        let img = pixel::face_of(&backend::skin_file(acc), acc);
         let tex = ctx.load_texture(key.clone(), img, TextureOptions::NEAREST);
         let id = tex.id();
         self.avatars.insert(key, tex);

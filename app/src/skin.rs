@@ -263,11 +263,7 @@ impl App {
             return Skin { tex: t.id(), slim: *slim };
         }
 
-        let loaded = match acc.skin.is_empty() {
-            true => None,
-            false => from_file(&backend::skin_file(&acc.uuid)),
-        };
-        let (img, slim) = loaded.unwrap_or_else(|| (generated(&acc.name), false));
+        let (img, slim) = from_file(&backend::skin_file(acc)).unwrap_or_else(|| (generated(&acc.name), false));
         let tex = ctx.load_texture(key.clone(), img, TextureOptions::NEAREST);
         let skin = Skin { tex: tex.id(), slim };
         self.skins.insert(key, (tex, slim));
