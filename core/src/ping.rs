@@ -1,6 +1,8 @@
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use hickory_resolver::Resolver;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -56,6 +58,23 @@ fn split_addr(addr: &str) -> (String, u16) {
     }
 }
 
+async fn srv_target(host: &str) -> Option<(String, u16)> {
+    let resolver = Resolver::builder_tokio().ok()?.build();
+    let records = resolver.srv_lookup(format!("_minecraft._tcp.{host}")).await.ok()?;
+    let best = records.iter().min_by_key(|r| r.priority())?;
+    let target = best.target().to_utf8().trim_end_matches('.').to_string();
+
+    Some((target, best.port()))
+}
+
+async fn connect_target(host: &str, port: u16) -> (String, u16) {
+    if port != 25565 || host.parse::<IpAddr>().is_ok() {
+        return (host.to_string(), port);
+    }
+
+    srv_target(host).await.unwrap_or_else(|| (host.to_string(), port))
+}
+
 fn flatten(v: &Value, out: &mut String) {
     match v {
         Value::String(s) => out.push_str(s),
@@ -90,8 +109,9 @@ fn strip_codes(s: &str) -> String {
 
 async fn query(addr: &str) -> Result<Status> {
     let (host, port) = split_addr(addr);
+    let (target, target_port) = connect_target(&host, port).await;
     let started = Instant::now();
-    let mut s = TcpStream::connect((host.as_str(), port)).await.context("server offline")?;
+    let mut s = TcpStream::connect((target.as_str(), target_port)).await.context("server offline")?;
     let latency_ms = started.elapsed().as_millis() as u32;
 
     let mut hs = Vec::new();
