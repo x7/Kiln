@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::fs;
 
@@ -81,7 +82,11 @@ pub async fn sync_boost(l: &Launcher, inst: &mut Instance, progress: &ProgressFn
 
     progress(Progress::new("Picking performance mods", 0, 1));
     let roots = BOOST_MODS.iter().map(|m| m.0.to_string()).collect();
-    let files = resolve(l, roots, &inst.game_version, &["fabric"]).await?;
+    let files = match resolve(l, roots, &inst.game_version, &["fabric"]).await {
+        Ok(f) => f,
+        Err(_) if synced => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let names: Vec<String> = files.iter().map(|f| f.filename.clone()).collect();
 
     let stale: Vec<String> = inst
@@ -117,9 +122,9 @@ async fn resolve(l: &Launcher, mut queue: Vec<String>, game: &str, loaders: &[&s
             continue;
         }
 
-        let ver = match latest_version(l, &project, game, loaders).await {
-            Ok(Some(v)) => v,
-            _ => continue,
+        let ver = match latest_version(l, &project, game, loaders).await? {
+            Some(v) => v,
+            None => continue,
         };
 
         if !seen.insert(ver.project_id.clone()) && ver.project_id != project {
@@ -140,9 +145,17 @@ fn json_list(items: &[&str]) -> String {
 async fn latest_version(l: &Launcher, project: &str, game: &str, loaders: &[&str]) -> Result<Option<MrVersion>> {
     let params = [("loaders", json_list(loaders)), ("game_versions", json_list(&[game]))];
     let url = reqwest::Url::parse_with_params(&format!("{MODRINTH}/project/{project}/version"), &params)?;
-    let list: Vec<MrVersion> = l.http.json(url.as_str()).await?;
+    let list: Vec<MrVersion> = match l.http.json(url.as_str()).await {
+        Ok(v) => v,
+        Err(e) if is_missing(&e) => return Ok(None),
+        Err(e) => return Err(e).context("Couldn't get mods from Modrinth"),
+    };
 
     Ok(list.into_iter().next())
+}
+
+fn is_missing(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()) == Some(StatusCode::NOT_FOUND)
 }
 
 pub fn loaders_for(loader: Loader) -> &'static [&'static str] {
