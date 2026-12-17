@@ -1,0 +1,99 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-22.04 }
+          - { name: windows, os: windows-latest }
+          - { name: macos, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          ${{ runner.os == 'macOS' && 'rustup target add aarch64-apple-darwin x86_64-apple-darwin' || 'true' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Test
+        run: cargo test --release --workspace --locked ${{ runner.os == 'macOS' && '--target aarch64-apple-darwin' || '' }}
+
+      - name: Build for Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --workspace --locked
+          mkdir -p dist/kiln
+          cp target/release/kiln target/release/kiln-signin packaging/linux/* dist/kiln/
+          cp app/assets/icon.png dist/kiln/kiln.png
+          tar -C dist -czf dist/kiln-linux.tar.gz kiln
+          rm -r dist/kiln
+
+      - name: Build for Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release --workspace --locked
+          mkdir -p dist/kiln
+          cp target/release/kiln.exe target/release/kiln-signin.exe dist/kiln/
+          (cd dist && 7z a kiln-windows.zip kiln)
+          rm -r dist/kiln
+
+      - name: Build for macOS
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          cargo build --release --workspace --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir out
+          for bin in kiln kiln-signin; do
+            lipo -create target/*-apple-darwin/release/$bin -output out/$bin
+          done
+          packaging/macos/bundle.sh out/*
+          ditto -c -k --keepParent dist/Kiln.app dist/kiln-macos.zip
+          rm -r dist/Kiln.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kiln-${{ matrix.name }}
+          path: dist/*
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest dist/* --target "$GITHUB_SHA" --title "Latest build" --notes "Built from $GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

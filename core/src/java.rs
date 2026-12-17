@@ -65,9 +65,10 @@ pub async fn resolve(l: &Launcher, version: &VersionJson, custom: &str, progress
         .map(|j| j.component.clone())
         .unwrap_or_else(|| "jre-legacy".to_string());
 
-    match install_runtime(l, &component, progress).await {
+    let platform = platform_key(has_arm_natives(version));
+    match install_runtime(l, &component, platform, progress).await {
         Ok(java) => Ok(java),
-        Err(e) if platform_key().is_none() => {
+        Err(e) if platform.is_none() => {
             eprintln!("falling back to system java: {e:#}");
             Ok(PathBuf::from("java"))
         }
@@ -75,9 +76,16 @@ pub async fn resolve(l: &Launcher, version: &VersionJson, custom: &str, progress
     }
 }
 
-async fn install_runtime(l: &Launcher, component: &str, progress: &ProgressFn) -> Result<PathBuf> {
-    let platform = platform_key().context("Mojang has no Java runtime for this platform")?;
-    let dir = l.paths.runtimes().join(component);
+fn has_arm_natives(version: &VersionJson) -> bool {
+    version.libraries.iter().any(|lib| lib.name.ends_with("natives-macos-arm64"))
+}
+
+async fn install_runtime(l: &Launcher, component: &str, platform: Option<&str>, progress: &ProgressFn) -> Result<PathBuf> {
+    let platform = platform.context("Mojang has no Java runtime for this platform")?;
+    let dir = match (platform, std::env::consts::ARCH) {
+        ("mac-os", "aarch64") => l.paths.runtimes().join(format!("{component}-x64")),
+        _ => l.paths.runtimes().join(component),
+    };
     let java = java_bin(&dir);
     if dir.join(MARKER).exists() && java.exists() {
         return Ok(java);
@@ -109,12 +117,13 @@ async fn install_runtime(l: &Launcher, component: &str, progress: &ProgressFn) -
     Ok(java)
 }
 
-fn platform_key() -> Option<&'static str> {
+fn platform_key(arm_natives: bool) -> Option<&'static str> {
     let key = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "linux",
         ("linux", "x86") => "linux-i386",
         ("macos", "x86_64") => "mac-os",
-        ("macos", "aarch64") => "mac-os-arm64",
+        ("macos", "aarch64") if arm_natives => "mac-os-arm64",
+        ("macos", "aarch64") => "mac-os",
         ("windows", "x86_64") => "windows-x64",
         ("windows", "x86") => "windows-x86",
         ("windows", "aarch64") => "windows-arm64",

@@ -1,3 +1,5 @@
 /target
 /app/gen
 /agent/build
+/dist
+/out

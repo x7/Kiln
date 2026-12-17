@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Kiln
+Comment=Minecraft launcher
+Exec=kiln
+Icon=kiln
+Terminal=false
+Categories=Game;
+StartupWMClass=dev.kiln.launcher

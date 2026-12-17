@@ -22,6 +22,16 @@ Kiln runs every Minecraft version from Infdev to the latest release, with Fabric
 - **Per instance.** Worlds, servers, screenshots, logs, memory and JVM presets.
 - **Accounts.** Offline accounts and Microsoft sign-in.
 
+## Install
+
+Download the [latest build](https://github.com/x7/Kiln/releases/latest).
+
+- **Windows:** unpack `kiln-windows.zip` and run `kiln.exe`.
+- **macOS:** unpack `kiln-macos.zip` and move `Kiln.app` to Applications. It runs on Apple silicon and Intel. The app isn't notarized, so macOS will ask you to allow it in Privacy & Security the first time.
+- **Linux (x86-64):** unpack `kiln-linux.tar.gz` and run `kiln`, or `install.sh` to add it to your app menu.
+
+On Apple silicon, Minecraft 1.18.2 and older run on Intel Java, so macOS needs Rosetta for those.
+
 ## Building
 
 You need Rust 1.85 or newer.
@@ -33,7 +43,7 @@ cargo build --release -p kiln -p kiln-signin
 
 `kiln-signin` is the small sign-in window for Microsoft accounts. It has to sit next to the `kiln` binary. If it is missing, Kiln opens the sign-in page in your browser instead.
 
-Kiln keeps its data in `~/.local/share/kiln`. Set `KILN_HOME` to use another folder.
+Kiln keeps its data in `~/.local/share/kiln` on Linux, `%AppData%\kiln` on Windows and `~/Library/Application Support/kiln` on macOS. Set `KILN_HOME` to use another folder.
 
 ### In-game menu agent
 
