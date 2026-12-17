@@ -16,8 +16,6 @@ done
 
 iconutil -c icns "$icons" -o "$app/Contents/Resources/kiln.icns"
 
-for bin in "$app/Contents/MacOS/"*; do
-    codesign --force --sign - "$bin"
-done
+codesign --force --sign - "$app/Contents/MacOS/kiln-signin"
 
 codesign --force --sign - "$app"
