@@ -169,22 +169,46 @@ async fn run_game(l: &Arc<Launcher>, id: &str, quick: Option<QuickPlay>) -> Resu
 
     record_playtime(l, id, started.elapsed().as_secs()).await;
 
-    let code = match (stopped, status.code()) {
-        (false, Some(c)) => c,
-        _ => return Ok("Game was stopped".to_string()),
+    if stopped {
+        return Ok("Game was stopped".to_string());
+    }
+
+    let code = match status.code() {
+        Some(c) => c,
+        None => return Ok(crashed(l, id, signal_reason(&status), since).await),
     };
 
     if code == 0 {
         return Ok("Game exited with code 0".to_string());
     }
 
-    Ok(crashed(l, id, code, since).await)
+    Ok(crashed(l, id, format!("Exit code {code}"), since).await)
 }
 
-async fn crashed(l: &Launcher, id: &str, code: i32, since: u64) -> String {
+#[cfg(unix)]
+fn signal_reason(status: &std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+
+    let signal = status.signal().unwrap_or(0);
+    let name = match signal {
+        6 => " (SIGABRT)",
+        9 => " (SIGKILL)",
+        11 => " (SIGSEGV)",
+        _ => "",
+    };
+
+    format!("Killed by signal {signal}{name}")
+}
+
+#[cfg(not(unix))]
+fn signal_reason(_status: &std::process::ExitStatus) -> String {
+    "Unknown exit".to_string()
+}
+
+async fn crashed(l: &Launcher, id: &str, reason: String, since: u64) -> String {
     let crash = match content::crash_since(&l.paths, id, since).await {
         Some(c) => c,
-        None => return format!("Crashed: Exit code {code}"),
+        None => return format!("Crashed: {reason}"),
     };
 
     emit_log(id, "ERROR", "Kiln", &format!("Minecraft crashed: {}", crash.description));
