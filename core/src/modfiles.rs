@@ -72,27 +72,52 @@ fn from_quilt(jar: &mut Jar, m: &mut ModFile) -> bool {
 }
 
 fn toml_value(src: &str, key: &str) -> Option<String> {
-    let line = src.lines().map(str::trim).find(|l| l.split('=').next().is_some_and(|k| k.trim() == key))?;
-    let raw = line.split_once('=')?.1.trim();
-    let quote = raw.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
+    let mut at = 0;
+    for line in src.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let k = match line.split_once('=') {
+            Some((k, _)) if k.trim() == key => k,
+            _ => continue,
+        };
+
+        return toml_string(src[start + k.len() + 1..].trim_start_matches([' ', '\t']));
     }
 
-    let body = raw.trim_start_matches(quote);
-    if body.is_empty() {
-        return toml_block(src, key);
-    }
-
-    Some(body.split(quote).next().unwrap_or_default().to_string())
+    None
 }
 
-fn toml_block(src: &str, key: &str) -> Option<String> {
-    let start = src.find(&format!("{key}="))?;
-    let after = src[start..].split_once("'''").or_else(|| src[start..].split_once("\"\"\""))?.1;
-    let body = after.split("'''").next()?.split("\"\"\"").next()?;
+fn toml_string(raw: &str) -> Option<String> {
+    for delim in ["'''", "\"\"\""] {
+        if let Some(rest) = raw.strip_prefix(delim) {
+            let body = &rest[..rest.find(delim)?];
 
-    Some(body.trim().lines().next().unwrap_or_default().to_string())
+            return Some(body.trim().lines().next().unwrap_or_default().to_string());
+        }
+    }
+
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let line = rest.lines().next().unwrap_or_default();
+
+        return Some(line[..line.find('\'')?].to_string());
+    }
+
+    let mut out = String::new();
+    let mut chars = raw.strip_prefix('"')?.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out.lines().next().unwrap_or_default().to_string()),
+            '\\' => out.push(match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                other => other,
+            }),
+            '\n' => return None,
+            _ => out.push(c),
+        }
+    }
+
+    None
 }
 
 fn manifest_version(jar: &mut Jar) -> String {
@@ -185,4 +210,22 @@ pub async fn delete(paths: &Paths, id: &str, file: &str) -> Result<()> {
     tokio::fs::remove_file(checked(paths, id, file)?).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toml_value;
+
+    #[test]
+    fn toml_strings() {
+        let src = "modLoader=\"javafml\"\n[[mods]]\nmodId=\"delight\"\nversion = \"1.2.3\"\ndisplayName=\"The \\\"Best\\\" Mod\"\nlogoFile='logo.png'\ndescription='''Farmer's Delight adds new crops'''\n";
+        assert_eq!(toml_value(src, "version").as_deref(), Some("1.2.3"));
+        assert_eq!(toml_value(src, "displayName").as_deref(), Some("The \"Best\" Mod"));
+        assert_eq!(toml_value(src, "logoFile").as_deref(), Some("logo.png"));
+        assert_eq!(toml_value(src, "description").as_deref(), Some("Farmer's Delight adds new crops"));
+        assert_eq!(toml_value(src, "missing"), None);
+
+        let block = "description = '''\r\n  Cooks food.\r\n  More lines.\r\n'''\r\n";
+        assert_eq!(toml_value(block, "description").as_deref(), Some("Cooks food."));
+    }
 }
