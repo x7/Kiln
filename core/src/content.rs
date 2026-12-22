@@ -105,7 +105,13 @@ pub async fn servers(paths: &Paths, id: &str) -> Vec<Server> {
         Err(_) => return Vec::new(),
     };
 
-    root.list("servers").iter().filter_map(server_of).collect()
+    server_list(&root)
+}
+
+fn server_list(root: &Nbt) -> Vec<Server> {
+    let shown = |e: &&Nbt| e.num("hidden").unwrap_or(0.0) == 0.0;
+
+    root.list("servers").iter().filter(shown).filter_map(server_of).collect()
 }
 
 async fn taken(path: &Path) -> u64 {
@@ -186,4 +192,44 @@ pub async fn delete_world(paths: &Paths, id: &str, folder: &str) -> Result<()> {
     fs::remove_dir_all(dir).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(buf: &mut Vec<u8>, kind: u8, key: &str) {
+        buf.push(kind);
+        buf.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        buf.extend_from_slice(key.as_bytes());
+    }
+
+    fn entry(ip: &str, hidden: Option<u8>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        tag(&mut buf, 8, "ip");
+        buf.extend_from_slice(&(ip.len() as u16).to_be_bytes());
+        buf.extend_from_slice(ip.as_bytes());
+        if let Some(h) = hidden {
+            tag(&mut buf, 1, "hidden");
+            buf.push(h);
+        }
+        buf.push(0);
+
+        buf
+    }
+
+    #[test]
+    fn hidden_servers() {
+        let entries = [entry("home.example.com", None), entry("direct.example.com", Some(1)), entry("friends.example.com:25566", Some(0))];
+        let mut buf = vec![10, 0, 0];
+        tag(&mut buf, 9, "servers");
+        buf.push(10);
+        buf.extend_from_slice(&(entries.len() as i32).to_be_bytes());
+        entries.iter().for_each(|e| buf.extend_from_slice(e));
+        buf.push(0);
+
+        let list = server_list(&nbt::parse(&buf).unwrap());
+        let ips: Vec<&str> = list.iter().map(|s| s.ip.as_str()).collect();
+        assert_eq!(ips, ["home.example.com", "friends.example.com:25566"]);
+    }
 }
