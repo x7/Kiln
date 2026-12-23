@@ -1,5 +1,6 @@
+use std::ffi::OsString;
 use std::fs::File;
-use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -144,8 +145,27 @@ fn extract_jar(jar: &Path, exclude: &[String], dest: &Path) -> Result<()> {
         }
 
         let file_name = name.rsplit('/').next().unwrap_or(&name);
-        let mut out = File::create(dest.join(file_name))?;
-        io::copy(&mut entry, &mut out)?;
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf)?;
+        write_native(&dest.join(file_name), &buf)?;
+    }
+
+    Ok(())
+}
+
+fn write_native(path: &Path, buf: &[u8]) -> Result<()> {
+    let same_size = std::fs::metadata(path).is_ok_and(|m| m.len() == buf.len() as u64);
+    if same_size && std::fs::read(path).is_ok_and(|old| old == buf) {
+        return Ok(());
+    }
+
+    let mut tmp = OsString::from(path.as_os_str());
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, buf)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
 
     Ok(())
@@ -157,4 +177,57 @@ fn wanted_native(name: &str, exclude: &[String]) -> bool {
     }
 
     NATIVE_EXTS.iter().any(|ext| name.ends_with(ext))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kiln-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        dir
+    }
+
+    fn jar_with(path: &Path, files: &[(&str, &[u8])]) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        for (name, body) in files {
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(body).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn natives_in_use_are_left_alone() {
+        let dir = scratch("natives");
+        let jar = dir.join("natives.jar");
+        jar_with(&jar, &[("linux/x64/libgame.so", b"new"), ("META-INF/libgame.so", b"skip")]);
+        let dest = dir.join("natives");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let same = dest.join("libgame.so");
+        std::fs::write(&same, b"new").unwrap();
+        let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        File::options().write(true).open(&same).unwrap().set_modified(old_time).unwrap();
+        extract_jar(&jar, &["META-INF/".to_string()], &dest).unwrap();
+        assert_eq!(std::fs::metadata(&same).unwrap().modified().unwrap(), old_time);
+        assert_eq!(std::fs::read(&same).unwrap(), b"new");
+
+        std::fs::write(&same, b"old").unwrap();
+        let held = dir.join("held.so");
+        std::fs::hard_link(&same, &held).unwrap();
+        extract_jar(&jar, &["META-INF/".to_string()], &dest).unwrap();
+        assert_eq!(std::fs::read(&same).unwrap(), b"new");
+        assert_eq!(std::fs::read(&held).unwrap(), b"old");
+        assert!(!dest.join("libgame.so.part").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
