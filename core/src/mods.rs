@@ -6,7 +6,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::fs;
 
-use crate::instance::{Instance, Loader};
+use crate::instance::{self, Instance, Loader};
 use crate::net::Download;
 use crate::{Launcher, Progress, ProgressFn};
 
@@ -70,13 +70,14 @@ pub async fn sync_boost(l: &Launcher, inst: &mut Instance, progress: &ProgressFn
     if !wanted {
         remove_files(&mods_dir, &inst.managed_mods).await;
         inst.managed_mods.clear();
+        inst.own_mods.clear();
         inst.boost_synced = None;
 
         return Ok(());
     }
 
     let synced = inst.boost_synced.as_deref() == Some(inst.game_version.as_str());
-    if synced && all_present(&mods_dir, &inst.managed_mods) {
+    if synced && all_present(&mods_dir, &[inst.managed_mods.as_slice(), &inst.own_mods].concat()) {
         return Ok(());
     }
 
@@ -87,6 +88,12 @@ pub async fn sync_boost(l: &Launcher, inst: &mut Instance, progress: &ProgressFn
         Err(_) if synced => return Ok(()),
         Err(e) => return Err(e),
     };
+
+    apply_boost(l, inst, &files, progress).await
+}
+
+async fn apply_boost(l: &Launcher, inst: &mut Instance, files: &[MrFile], progress: &ProgressFn) -> Result<()> {
+    let mods_dir = l.paths.game_dir(&inst.id).join("mods");
     let names: Vec<String> = files.iter().map(|f| f.filename.clone()).collect();
 
     let stale: Vec<String> = inst
@@ -96,6 +103,13 @@ pub async fn sync_boost(l: &Launcher, inst: &mut Instance, progress: &ProgressFn
         .cloned()
         .collect();
     remove_files(&mods_dir, &stale).await;
+
+    let (own, managed) = names
+        .into_iter()
+        .partition(|n| !inst.managed_mods.contains(n) && mods_dir.join(n).exists());
+    inst.own_mods = own;
+    inst.managed_mods = managed;
+    instance::save(&l.paths, inst).await?;
 
     let list = files
         .iter()
@@ -107,7 +121,6 @@ pub async fn sync_boost(l: &Launcher, inst: &mut Instance, progress: &ProgressFn
         .collect();
     l.http.fetch_all(list, "Performance mods", progress).await?;
 
-    inst.managed_mods = names;
     inst.boost_synced = Some(inst.game_version.clone());
 
     Ok(())
@@ -217,7 +230,13 @@ pub async fn install(l: &Launcher, inst: &Instance, project: &str, progress: &Pr
         .collect();
     l.http.fetch_all(list, "Downloading mod", progress).await?;
 
-    Ok(files.into_iter().map(|f| f.filename).collect())
+    let names: Vec<String> = files.into_iter().map(|f| f.filename).collect();
+    let mut fresh = instance::get(&l.paths, &inst.id).await?;
+    if fresh.claim_mods(&names) {
+        instance::save(&l.paths, &fresh).await?;
+    }
+
+    Ok(names)
 }
 
 fn safe_name(name: &str) -> bool {
@@ -231,5 +250,66 @@ fn all_present(dir: &Path, names: &[String]) -> bool {
 async fn remove_files(dir: &Path, names: &[String]) {
     for name in names {
         let _ = fs::remove_file(dir.join(name)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::instance::InstanceDraft;
+    use crate::paths::Paths;
+
+    fn boost_file(name: &str) -> MrFile {
+        MrFile {
+            url: String::new(),
+            filename: name.to_string(),
+            primary: true,
+            hashes: MrHashes { sha1: None },
+            size: 3,
+        }
+    }
+
+    #[tokio::test]
+    async fn boost_off_keeps_your_own_mods() {
+        let root = std::env::temp_dir().join(format!("kiln-test-boost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let l = Launcher { paths: Paths { root: root.clone() }, ..Launcher::new() };
+        let quiet: ProgressFn = Arc::new(|_| {});
+        let draft = InstanceDraft {
+            name: "Boost".to_string(),
+            game_version: "1.21.1".to_string(),
+            loader: Loader::Fabric,
+            loader_version: None,
+            fps_boost: true,
+            memory_mb: None,
+            jvm_args: String::new(),
+            scene: None,
+        };
+        let mut inst = instance::create(&l.paths, draft).await.unwrap();
+        let dir = l.paths.game_dir(&inst.id).join("mods");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        inst.managed_mods = vec!["lithium.jar".to_string(), "sodium.jar".to_string()];
+        for name in ["lithium.jar", "sodium.jar", "entityculling.jar"] {
+            std::fs::write(dir.join(name), b"jar").unwrap();
+        }
+
+        let files = [boost_file("lithium.jar"), boost_file("sodium.jar"), boost_file("entityculling.jar")];
+        apply_boost(&l, &mut inst, &files, &quiet).await.unwrap();
+        assert_eq!(inst.managed_mods, ["lithium.jar", "sodium.jar"]);
+
+        assert!(inst.claim_mods(&["iris.jar".to_string(), "sodium.jar".to_string()]));
+        sync_boost(&l, &mut inst, &quiet).await.unwrap();
+        assert_eq!(inst.managed_mods, ["lithium.jar"]);
+
+        inst.fps_boost = false;
+        sync_boost(&l, &mut inst, &quiet).await.unwrap();
+        assert!(!dir.join("lithium.jar").exists());
+        assert!(dir.join("sodium.jar").exists());
+        assert!(dir.join("entityculling.jar").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

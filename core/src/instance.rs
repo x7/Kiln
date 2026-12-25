@@ -53,6 +53,8 @@ pub struct Instance {
     #[serde(default)]
     pub managed_mods: Vec<String>,
     #[serde(default)]
+    pub own_mods: Vec<String>,
+    #[serde(default)]
     pub boost_synced: Option<String>,
     #[serde(default)]
     pub installed: Option<String>,
@@ -71,6 +73,15 @@ impl Instance {
         self.joined.retain(|j| j.ip != ip);
         self.joined.insert(0, Joined { ip: ip.to_string(), at });
         self.joined.truncate(6);
+    }
+
+    pub fn claim_mods(&mut self, files: &[String]) -> bool {
+        let (own, managed): (Vec<_>, Vec<_>) = self.managed_mods.drain(..).partition(|m| files.contains(m));
+        let claimed = !own.is_empty();
+        self.managed_mods = managed;
+        self.own_mods.extend(own);
+
+        claimed
     }
 }
 
@@ -176,6 +187,7 @@ pub async fn create(paths: &Paths, draft: InstanceDraft) -> Result<Instance> {
         last_played: None,
         playtime: 0,
         managed_mods: Vec::new(),
+        own_mods: Vec::new(),
         boost_synced: None,
         installed: None,
         joined: Vec::new(),

@@ -268,6 +268,7 @@ fn install(app: &mut App, inst: Instance, project: String, title: String) {
         app.detail.forget("mods");
         if res.is_ok() {
             app.detail.busy.insert(format!("done:{pid}"));
+            app.refresh();
         }
 
         match res {
