@@ -231,25 +231,16 @@ async fn pick_account(l: &Launcher, settings: &Settings) -> Result<Account> {
 }
 
 async fn record_playtime(l: &Launcher, id: &str, secs: u64) {
-    let mut inst = match instance::get(&l.paths, id).await {
-        Ok(i) => i,
-        Err(_) => return,
-    };
-
-    inst.playtime += secs;
-    inst.last_played = Some(kiln_core::now());
-    let _ = instance::save(&l.paths, &inst).await;
+    let played = instance::edit(&l.paths, id, |inst| {
+        inst.playtime += secs;
+        inst.last_played = Some(kiln_core::now());
+    });
+    let _ = played.await;
 }
 
 async fn record_join(id: String, ip: String) {
     let l = launcher();
-    let mut inst = match instance::get(&l.paths, &id).await {
-        Ok(i) => i,
-        Err(_) => return,
-    };
-
-    inst.record_join(&ip, kiln_core::now());
-    let _ = instance::save(&l.paths, &inst).await;
+    let _ = instance::edit(&l.paths, &id, |inst| inst.record_join(&ip, kiln_core::now())).await;
 }
 
 fn pipe_output<R: AsyncRead + Unpin + Send + 'static>(id: &str, reader: Option<R>, stderr: bool) {

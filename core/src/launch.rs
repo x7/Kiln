@@ -83,7 +83,12 @@ pub async fn prepare_instance(l: &Launcher, inst: &mut Instance, progress: &Prog
     let loader = inst.loader_version.clone().unwrap_or_default();
     let id = loaders::install(l, inst.loader, &inst.game_version, &loader, progress).await?;
     mods::sync_boost(l, inst, progress).await?;
-    instance::save(&l.paths, inst).await?;
+    instance::edit(&l.paths, &inst.id, |now| {
+        if now.same_game(inst) && now.loader_version.is_none() {
+            now.loader_version = inst.loader_version.clone();
+        }
+    })
+    .await?;
 
     Ok(id)
 }
@@ -105,8 +110,14 @@ pub async fn install_all(
 
 pub async fn mark_installed(l: &Launcher, inst: &mut Instance, version_id: &str) -> Result<()> {
     inst.installed = Some(version_id.to_string());
+    instance::edit(&l.paths, &inst.id, |now| {
+        if now.same_game(inst) && now.loader_version == inst.loader_version {
+            now.installed = inst.installed.clone();
+        }
+    })
+    .await?;
 
-    instance::save(&l.paths, inst).await
+    Ok(())
 }
 
 pub async fn plan(
@@ -241,4 +252,50 @@ fn preset_flags(preset: &str, java: u32) -> Vec<String> {
     };
 
     flags.into_iter().map(String::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::instance::InstanceDraft;
+    use crate::paths::Paths;
+
+    fn draft(name: &str, game_version: &str, memory_mb: Option<u32>) -> InstanceDraft {
+        InstanceDraft {
+            name: name.to_string(),
+            game_version: game_version.to_string(),
+            loader: Loader::Vanilla,
+            loader_version: None,
+            fps_boost: false,
+            memory_mb,
+            jvm_args: String::new(),
+            scene: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn edits_during_an_install_are_kept() {
+        let root = std::env::temp_dir().join(format!("kiln-test-edits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let l = Launcher { paths: Paths { root: root.clone() }, ..Launcher::new() };
+        let quiet: ProgressFn = Arc::new(|_| {});
+
+        let mut inst = instance::create(&l.paths, draft("Old", "1.21.1", None)).await.unwrap();
+        instance::update(&l.paths, &inst.id, draft("New", "1.21.1", Some(4096))).await.unwrap();
+        let id = prepare_instance(&l, &mut inst, &quiet).await.unwrap();
+        mark_installed(&l, &mut inst, &id).await.unwrap();
+        let now = instance::get(&l.paths, &inst.id).await.unwrap();
+        assert_eq!((now.name.as_str(), now.memory_mb), ("New", Some(4096)));
+        assert_eq!(now.installed.as_deref(), Some("1.21.1"));
+
+        instance::update(&l.paths, &inst.id, draft("New", "1.20.1", Some(4096))).await.unwrap();
+        mark_installed(&l, &mut inst, &id).await.unwrap();
+        let now = instance::get(&l.paths, &inst.id).await.unwrap();
+        assert_eq!(now.game_version, "1.20.1");
+        assert_eq!(now.installed, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

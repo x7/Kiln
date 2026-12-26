@@ -73,7 +73,7 @@ pub async fn sync_boost(l: &Launcher, inst: &mut Instance, progress: &ProgressFn
         inst.own_mods.clear();
         inst.boost_synced = None;
 
-        return Ok(());
+        return save_boost(l, inst).await;
     }
 
     let synced = inst.boost_synced.as_deref() == Some(inst.game_version.as_str());
@@ -109,7 +109,7 @@ async fn apply_boost(l: &Launcher, inst: &mut Instance, files: &[MrFile], progre
         .partition(|n| !inst.managed_mods.contains(n) && mods_dir.join(n).exists());
     inst.own_mods = own;
     inst.managed_mods = managed;
-    instance::save(&l.paths, inst).await?;
+    save_boost(l, inst).await?;
 
     let list = files
         .iter()
@@ -122,6 +122,18 @@ async fn apply_boost(l: &Launcher, inst: &mut Instance, files: &[MrFile], progre
     l.http.fetch_all(list, "Performance mods", progress).await?;
 
     inst.boost_synced = Some(inst.game_version.clone());
+    instance::edit(&l.paths, &inst.id, |now| now.boost_synced = inst.boost_synced.clone()).await?;
+
+    Ok(())
+}
+
+async fn save_boost(l: &Launcher, inst: &Instance) -> Result<()> {
+    instance::edit(&l.paths, &inst.id, |now| {
+        now.managed_mods = inst.managed_mods.clone();
+        now.own_mods = inst.own_mods.clone();
+        now.boost_synced = inst.boost_synced.clone();
+    })
+    .await?;
 
     Ok(())
 }
@@ -231,10 +243,10 @@ pub async fn install(l: &Launcher, inst: &Instance, project: &str, progress: &Pr
     l.http.fetch_all(list, "Downloading mod", progress).await?;
 
     let names: Vec<String> = files.into_iter().map(|f| f.filename).collect();
-    let mut fresh = instance::get(&l.paths, &inst.id).await?;
-    if fresh.claim_mods(&names) {
-        instance::save(&l.paths, &fresh).await?;
-    }
+    instance::edit(&l.paths, &inst.id, |now| {
+        now.claim_mods(&names);
+    })
+    .await?;
 
     Ok(names)
 }

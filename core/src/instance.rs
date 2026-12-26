@@ -1,9 +1,12 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
+use tokio::sync::Mutex;
 
 use crate::paths::Paths;
 use crate::store;
+
+static EDITING: Mutex<()> = Mutex::const_new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +76,10 @@ impl Instance {
         self.joined.retain(|j| j.ip != ip);
         self.joined.insert(0, Joined { ip: ip.to_string(), at });
         self.joined.truncate(6);
+    }
+
+    pub fn same_game(&self, other: &Instance) -> bool {
+        self.game_version == other.game_version && self.loader == other.loader
     }
 
     pub fn claim_mods(&mut self, files: &[String]) -> bool {
@@ -170,6 +177,15 @@ pub async fn save(paths: &Paths, inst: &Instance) -> Result<()> {
     store::write_json(&file(paths, &inst.id), inst).await
 }
 
+pub async fn edit(paths: &Paths, id: &str, change: impl FnOnce(&mut Instance)) -> Result<Instance> {
+    let _guard = EDITING.lock().await;
+    let mut inst = get(paths, id).await?;
+    change(&mut inst);
+    save(paths, &inst).await?;
+
+    Ok(inst)
+}
+
 pub async fn create(paths: &Paths, draft: InstanceDraft) -> Result<Instance> {
     let id = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
 
@@ -200,11 +216,7 @@ pub async fn create(paths: &Paths, draft: InstanceDraft) -> Result<Instance> {
 }
 
 pub async fn update(paths: &Paths, id: &str, draft: InstanceDraft) -> Result<Instance> {
-    let mut inst = get(paths, id).await?;
-    inst.apply(draft);
-    save(paths, &inst).await?;
-
-    Ok(inst)
+    edit(paths, id, |inst| inst.apply(draft)).await
 }
 
 pub async fn delete(paths: &Paths, id: &str) -> Result<()> {
