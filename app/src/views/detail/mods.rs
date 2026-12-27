@@ -176,6 +176,7 @@ fn changed(fut: impl Future<Output = anyhow::Result<()>> + Send + 'static) {
         }
 
         app.detail.forget("mods");
+        app.refresh();
     });
 }
 

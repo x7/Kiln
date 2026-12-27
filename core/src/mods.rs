@@ -6,7 +6,8 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::fs;
 
-use crate::instance::{self, Instance, Loader};
+use crate::instance::{self, Instance, Loader, PackFile};
+use crate::modfiles::OFF;
 use crate::net::Download;
 use crate::{Launcher, Progress, ProgressFn};
 
@@ -30,7 +31,7 @@ struct MrVersion {
     dependencies: Vec<MrDep>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct MrFile {
     url: String,
     filename: String,
@@ -40,7 +41,7 @@ struct MrFile {
     size: u64,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct MrHashes {
     sha1: Option<String>,
 }
@@ -52,8 +53,17 @@ struct MrDep {
 }
 
 impl MrVersion {
-    fn primary_file(&self) -> Option<MrFile> {
-        self.files.iter().find(|f| f.primary).or(self.files.first()).cloned()
+    fn primary_file(&self) -> Option<PackFile> {
+        let f = self.files.iter().find(|f| f.primary).or(self.files.first())?;
+
+        Some(PackFile {
+            project: self.project_id.clone(),
+            file: f.filename.clone(),
+            url: f.url.clone(),
+            sha1: f.hashes.sha1.clone(),
+            size: f.size,
+            needs: self.required().collect(),
+        })
     }
 
     fn required(&self) -> impl Iterator<Item = String> + '_ {
@@ -71,13 +81,19 @@ pub async fn sync_boost(l: &Launcher, inst: &mut Instance, progress: &ProgressFn
         remove_files(&mods_dir, &inst.managed_mods).await;
         inst.managed_mods.clear();
         inst.own_mods.clear();
+        inst.boost_pack.clear();
         inst.boost_synced = None;
 
         return save_boost(l, inst).await;
     }
 
     let synced = inst.boost_synced.as_deref() == Some(inst.game_version.as_str());
-    if synced && all_present(&mods_dir, &[inst.managed_mods.as_slice(), &inst.own_mods].concat()) {
+    if synced && boost_settled(&mods_dir, inst) {
+        return Ok(());
+    }
+
+    let pack = inst.boost_pack.clone();
+    if synced && !pack.is_empty() && apply_boost(l, inst, &pack, progress).await.is_ok() {
         return Ok(());
     }
 
@@ -92,33 +108,61 @@ pub async fn sync_boost(l: &Launcher, inst: &mut Instance, progress: &ProgressFn
     apply_boost(l, inst, &files, progress).await
 }
 
-async fn apply_boost(l: &Launcher, inst: &mut Instance, files: &[MrFile], progress: &ProgressFn) -> Result<()> {
-    let mods_dir = l.paths.game_dir(&inst.id).join("mods");
-    let names: Vec<String> = files.iter().map(|f| f.filename.clone()).collect();
+fn boost_settled(dir: &Path, inst: &Instance) -> bool {
+    if inst.boost_pack.is_empty() {
+        let brought_back = inst.managed_mods.iter().any(|n| is_off(dir, n));
 
-    let stale: Vec<String> = inst
-        .managed_mods
-        .iter()
-        .filter(|m| !names.contains(m))
-        .cloned()
-        .collect();
+        return !brought_back && all_present(dir, &[inst.managed_mods.as_slice(), &inst.own_mods].concat());
+    }
+
+    let (managed, own) = split_boost(dir, inst, &inst.boost_pack);
+
+    managed == inst.managed_mods && own == inst.own_mods && managed.iter().all(|n| dir.join(n).exists())
+}
+
+fn split_boost(dir: &Path, inst: &Instance, pack: &[PackFile]) -> (Vec<String>, Vec<String>) {
+    let declined = |f: &PackFile| match inst.managed_mods.contains(&f.file) {
+        true => is_off(dir, &f.file),
+        false => !dir.join(&f.file).exists() && (is_off(dir, &f.file) || inst.own_mods.contains(&f.file)),
+    };
+
+    let (mut off, mut on): (Vec<&PackFile>, Vec<&PackFile>) = pack.iter().partition(|f| declined(f));
+    while let Some(i) = off.iter().position(|f| on.iter().any(|o| o.needs.contains(&f.project))) {
+        on.push(off.remove(i));
+    }
+
+    let yours = |f: &PackFile| !inst.managed_mods.contains(&f.file) && dir.join(&f.file).exists();
+    let (managed, own): (Vec<&PackFile>, Vec<_>) = pack.iter().partition(|f| on.iter().any(|o| o.file == f.file) && !yours(f));
+    let names = |list: Vec<&PackFile>| list.into_iter().map(|f| f.file.clone()).collect();
+
+    (names(managed), names(own))
+}
+
+fn carry_off(dir: &Path, inst: &mut Instance, pack: &[PackFile]) {
+    let off_own = inst.own_mods.iter().filter(|n| !dir.join(n).exists());
+    let off_managed = inst.managed_mods.iter().filter(|n| is_off(dir, n));
+    let off: Vec<&str> = off_own.chain(off_managed).map(|n| stem(n)).filter(|s| !s.is_empty()).collect();
+    let newer = pack.iter().map(|f| &f.file).filter(|n| off.contains(&stem(n)) && !inst.own_mods.contains(n));
+    let newer: Vec<String> = newer.cloned().collect();
+    inst.own_mods.extend(newer);
+}
+
+fn stem(name: &str) -> &str {
+    name.split(|c: char| c.is_ascii_digit()).next().unwrap_or_default()
+}
+
+async fn apply_boost(l: &Launcher, inst: &mut Instance, files: &[PackFile], progress: &ProgressFn) -> Result<()> {
+    let mods_dir = l.paths.game_dir(&inst.id).join("mods");
+    carry_off(&mods_dir, inst, files);
+    let (managed, own) = split_boost(&mods_dir, inst, files);
+    let stale: Vec<String> = inst.managed_mods.iter().filter(|m| !managed.contains(m)).cloned().collect();
     remove_files(&mods_dir, &stale).await;
 
-    let (own, managed) = names
-        .into_iter()
-        .partition(|n| !inst.managed_mods.contains(n) && mods_dir.join(n).exists());
+    let list = files.iter().filter(|f| managed.contains(&f.file)).map(|f| download(f, &mods_dir)).collect();
     inst.own_mods = own;
     inst.managed_mods = managed;
+    inst.boost_pack = files.to_vec();
     save_boost(l, inst).await?;
-
-    let list = files
-        .iter()
-        .map(|f| {
-            Download::new(f.url.clone(), mods_dir.join(&f.filename))
-                .sha1(f.hashes.sha1.clone())
-                .size(Some(f.size))
-        })
-        .collect();
     l.http.fetch_all(list, "Performance mods", progress).await?;
 
     inst.boost_synced = Some(inst.game_version.clone());
@@ -127,10 +171,15 @@ async fn apply_boost(l: &Launcher, inst: &mut Instance, files: &[MrFile], progre
     Ok(())
 }
 
+fn download(f: &PackFile, dir: &Path) -> Download {
+    Download::new(f.url.clone(), dir.join(&f.file)).sha1(f.sha1.clone()).size(Some(f.size))
+}
+
 async fn save_boost(l: &Launcher, inst: &Instance) -> Result<()> {
     instance::edit(&l.paths, &inst.id, |now| {
         now.managed_mods = inst.managed_mods.clone();
         now.own_mods = inst.own_mods.clone();
+        now.boost_pack = inst.boost_pack.clone();
         now.boost_synced = inst.boost_synced.clone();
     })
     .await?;
@@ -138,7 +187,7 @@ async fn save_boost(l: &Launcher, inst: &Instance) -> Result<()> {
     Ok(())
 }
 
-async fn resolve(l: &Launcher, mut queue: Vec<String>, game: &str, loaders: &[&str]) -> Result<Vec<MrFile>> {
+async fn resolve(l: &Launcher, mut queue: Vec<String>, game: &str, loaders: &[&str]) -> Result<Vec<PackFile>> {
     let mut seen = HashSet::new();
     let mut ret = Vec::new();
 
@@ -157,7 +206,7 @@ async fn resolve(l: &Launcher, mut queue: Vec<String>, game: &str, loaders: &[&s
         }
 
         queue.extend(ver.required());
-        ret.extend(ver.primary_file().filter(|f| safe_name(&f.filename)));
+        ret.extend(ver.primary_file().filter(|f| safe_name(&f.file)));
     }
 
     Ok(ret)
@@ -236,13 +285,10 @@ pub async fn install(l: &Launcher, inst: &Instance, project: &str, progress: &Pr
     }
 
     let dir = l.paths.game_dir(&inst.id).join("mods");
-    let list = files
-        .iter()
-        .map(|f| Download::new(f.url.clone(), dir.join(&f.filename)).sha1(f.hashes.sha1.clone()).size(Some(f.size)))
-        .collect();
+    let list = files.iter().map(|f| download(f, &dir)).collect();
     l.http.fetch_all(list, "Downloading mod", progress).await?;
 
-    let names: Vec<String> = files.into_iter().map(|f| f.filename).collect();
+    let names: Vec<String> = files.into_iter().map(|f| f.file).collect();
     instance::edit(&l.paths, &inst.id, |now| {
         now.claim_mods(&names);
     })
@@ -259,6 +305,10 @@ fn all_present(dir: &Path, names: &[String]) -> bool {
     !names.is_empty() && names.iter().all(|n| dir.join(n).exists())
 }
 
+fn is_off(dir: &Path, name: &str) -> bool {
+    dir.join(format!("{name}{OFF}")).exists()
+}
+
 async fn remove_files(dir: &Path, names: &[String]) {
     for name in names {
         let _ = fs::remove_file(dir.join(name)).await;
@@ -271,15 +321,30 @@ mod tests {
 
     use super::*;
     use crate::instance::InstanceDraft;
+    use crate::modfiles;
     use crate::paths::Paths;
 
-    fn boost_file(name: &str) -> MrFile {
-        MrFile {
-            url: String::new(),
-            filename: name.to_string(),
-            primary: true,
-            hashes: MrHashes { sha1: None },
+    fn boost_file(name: &str, url: &str) -> PackFile {
+        PackFile {
+            project: name.trim_end_matches(".jar").to_string(),
+            file: name.to_string(),
+            url: url.to_string(),
+            sha1: None,
             size: 3,
+            needs: Vec::new(),
+        }
+    }
+
+    fn boosted() -> InstanceDraft {
+        InstanceDraft {
+            name: "Boost".to_string(),
+            game_version: "1.21.1".to_string(),
+            loader: Loader::Fabric,
+            loader_version: None,
+            fps_boost: true,
+            memory_mb: None,
+            jvm_args: String::new(),
+            scene: None,
         }
     }
 
@@ -289,17 +354,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let l = Launcher { paths: Paths { root: root.clone() }, ..Launcher::new() };
         let quiet: ProgressFn = Arc::new(|_| {});
-        let draft = InstanceDraft {
-            name: "Boost".to_string(),
-            game_version: "1.21.1".to_string(),
-            loader: Loader::Fabric,
-            loader_version: None,
-            fps_boost: true,
-            memory_mb: None,
-            jvm_args: String::new(),
-            scene: None,
-        };
-        let mut inst = instance::create(&l.paths, draft).await.unwrap();
+        let mut inst = instance::create(&l.paths, boosted()).await.unwrap();
         let dir = l.paths.game_dir(&inst.id).join("mods");
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -308,7 +363,7 @@ mod tests {
             std::fs::write(dir.join(name), b"jar").unwrap();
         }
 
-        let files = [boost_file("lithium.jar"), boost_file("sodium.jar"), boost_file("entityculling.jar")];
+        let files = [boost_file("lithium.jar", ""), boost_file("sodium.jar", ""), boost_file("entityculling.jar", "")];
         apply_boost(&l, &mut inst, &files, &quiet).await.unwrap();
         assert_eq!(inst.managed_mods, ["lithium.jar", "sodium.jar"]);
 
@@ -321,6 +376,65 @@ mod tests {
         assert!(!dir.join("lithium.jar").exists());
         assert!(dir.join("sodium.jar").exists());
         assert!(dir.join("entityculling.jar").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn jar_host() -> String {
+        let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = host.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in host.incoming().flatten() {
+                let _ = std::io::Read::read(&mut s, &mut [0; 4096]);
+                let _ = std::io::Write::write_all(&mut s, b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\njar");
+            }
+        });
+
+        format!("http://{addr}/mod.jar")
+    }
+
+    #[tokio::test]
+    async fn mods_you_turned_off_stay_off() {
+        let root = std::env::temp_dir().join(format!("kiln-test-boost-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let l = Launcher { paths: Paths { root: root.clone() }, ..Launcher::new() };
+        let quiet: ProgressFn = Arc::new(|_| {});
+        let mut inst = instance::create(&l.paths, boosted()).await.unwrap();
+        let id = inst.id.clone();
+        let dir = l.paths.game_dir(&id).join("mods");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["sodium.jar", "modernfix.jar", "fabric-api-1.jar"] {
+            std::fs::write(dir.join(name), b"jar").unwrap();
+        }
+
+        let url = jar_host();
+        let mut files = ["sodium.jar", "modernfix.jar", "fabric-api-1.jar", "lithium.jar"].map(|n| boost_file(n, &url));
+        apply_boost(&l, &mut inst, &files, &quiet).await.unwrap();
+        assert!(dir.join("lithium.jar").exists());
+
+        modfiles::set_enabled(&l.paths, &id, "sodium.jar", false).await.unwrap();
+        modfiles::delete(&l.paths, &id, "modernfix.jar").await.unwrap();
+        sync_boost(&l, &mut inst, &quiet).await.unwrap();
+        assert!(!dir.join("sodium.jar").exists());
+        assert!(!dir.join("modernfix.jar").exists());
+        assert!(dir.join("lithium.jar").exists());
+
+        modfiles::set_enabled(&l.paths, &id, "sodium.jar.disabled", true).await.unwrap();
+        sync_boost(&l, &mut inst, &quiet).await.unwrap();
+        assert_eq!(inst.managed_mods, ["lithium.jar"]);
+
+        modfiles::set_enabled(&l.paths, &id, "fabric-api-1.jar", false).await.unwrap();
+        files[2] = boost_file("fabric-api-2.jar", &url);
+        apply_boost(&l, &mut inst, &files, &quiet).await.unwrap();
+        assert!(!dir.join("fabric-api-2.jar").exists());
+
+        files[3].needs = vec![files[2].project.clone()];
+        apply_boost(&l, &mut inst, &files, &quiet).await.unwrap();
+        assert!(dir.join("fabric-api-2.jar").exists());
+
+        std::fs::write(dir.join("lithium.jar.disabled"), b"jar").unwrap();
+        sync_boost(&l, &mut inst, &quiet).await.unwrap();
+        assert!(!dir.join("lithium.jar").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

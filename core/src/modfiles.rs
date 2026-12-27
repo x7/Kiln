@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde_json::Value;
 
+use crate::instance;
 use crate::paths::Paths;
 
-const OFF: &str = ".disabled";
+pub(crate) const OFF: &str = ".disabled";
 
 #[derive(Clone, Debug, Default)]
 pub struct ModFile {
@@ -202,6 +203,12 @@ pub async fn set_enabled(paths: &Paths, id: &str, file: &str, on: bool) -> Resul
     };
 
     tokio::fs::rename(from, checked(paths, id, &to)?).await?;
+    if on {
+        instance::edit(paths, id, |now| {
+            now.claim_mods(&[to]);
+        })
+        .await?;
+    }
 
     Ok(())
 }

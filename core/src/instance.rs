@@ -58,11 +58,25 @@ pub struct Instance {
     #[serde(default)]
     pub own_mods: Vec<String>,
     #[serde(default)]
+    pub boost_pack: Vec<PackFile>,
+    #[serde(default)]
     pub boost_synced: Option<String>,
     #[serde(default)]
     pub installed: Option<String>,
     #[serde(default)]
     pub joined: Vec<Joined>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackFile {
+    pub project: String,
+    pub file: String,
+    pub url: String,
+    #[serde(default)]
+    pub sha1: Option<String>,
+    pub size: u64,
+    #[serde(default)]
+    pub needs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,6 +218,7 @@ pub async fn create(paths: &Paths, draft: InstanceDraft) -> Result<Instance> {
         playtime: 0,
         managed_mods: Vec::new(),
         own_mods: Vec::new(),
+        boost_pack: Vec::new(),
         boost_synced: None,
         installed: None,
         joined: Vec::new(),
