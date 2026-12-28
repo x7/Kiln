@@ -279,7 +279,7 @@ const MCLOGS_MAX_LINES: usize = 25000;
 pub async fn share_log(text: String) -> Res<String> {
     let lines: Vec<&str> = text.lines().collect();
     let body = lines[lines.len().saturating_sub(MCLOGS_MAX_LINES)..].join("\n");
-    let res = launcher().http.client().post(MCLOGS).form(&[("content", body)]).send().await.map_err(|e| format!("Couldn't reach mclo.gs: {e}"))?;
+    let res = launcher().http.uploads().post(MCLOGS).form(&[("content", body)]).send().await.map_err(|e| format!("Couldn't reach mclo.gs: {e}"))?;
     let json: serde_json::Value = res.json().await.map_err(|e| format!("mclo.gs sent a bad reply: {e}"))?;
     match json["url"].as_str() {
         Some(u) => Ok(u.to_string()),

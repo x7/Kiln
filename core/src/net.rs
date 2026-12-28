@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -13,6 +13,8 @@ use crate::{Progress, ProgressFn};
 
 const PARALLEL: usize = 24;
 const RETRIES: usize = 3;
+const STALL: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(30) };
+const UPLOAD_LIMIT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug)]
 pub struct Download {
@@ -52,6 +54,7 @@ impl Download {
 
 struct Counter<'a> {
     done: AtomicU64,
+    stalled: AtomicBool,
     total: u64,
     step: u64,
     stage: &'a str,
@@ -70,21 +73,28 @@ impl Counter<'_> {
 #[derive(Clone)]
 pub struct Http {
     client: reqwest::Client,
+    uploads: reqwest::Client,
 }
 
 impl Http {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("kiln-launcher/{}", crate::VERSION))
-            .connect_timeout(Duration::from_secs(15))
-            .build()
-            .expect("failed to build http client");
+        let builder = || {
+            reqwest::Client::builder()
+                .user_agent(format!("kiln-launcher/{}", crate::VERSION))
+                .connect_timeout(Duration::from_secs(15))
+        };
+        let client = builder().read_timeout(STALL).build().expect("failed to build http client");
+        let uploads = builder().timeout(UPLOAD_LIMIT).build().expect("failed to build http client");
 
-        Self { client }
+        Self { client, uploads }
     }
 
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    pub fn uploads(&self) -> &reqwest::Client {
+        &self.uploads
     }
 
     pub async fn json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
@@ -140,6 +150,7 @@ impl Http {
         let total = list.len() as u64;
         let counter = Counter {
             done: AtomicU64::new(0),
+            stalled: AtomicBool::new(false),
             total,
             step: (total / 150).max(1),
             stage,
@@ -157,7 +168,14 @@ impl Http {
     }
 
     async fn fetch_counted(&self, dl: &Download, counter: &Counter<'_>) -> Result<()> {
+        if counter.stalled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
         let res = self.fetch(dl).await;
+        if res.as_ref().is_err_and(timed_out) {
+            counter.stalled.store(true, Ordering::Relaxed);
+        }
         counter.tick();
 
         res
@@ -168,6 +186,10 @@ impl Default for Http {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn timed_out(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|e| e.downcast_ref::<reqwest::Error>()).any(|e| e.is_timeout())
 }
 
 fn dedupe(list: Vec<Download>) -> Vec<Download> {
@@ -212,4 +234,85 @@ async fn mark_executable(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 async fn mark_executable(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    fn host(serve: fn(usize, &mut std::net::TcpStream)) -> (String, Arc<AtomicUsize>) {
+        let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = host.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        std::thread::spawn(move || {
+            for mut s in host.incoming().flatten() {
+                let n = count.fetch_add(1, Ordering::Relaxed);
+                std::thread::spawn(move || {
+                    let _ = s.read(&mut [0; 4096]);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n");
+                    serve(n, &mut s);
+                });
+            }
+        });
+
+        (format!("http://{addr}"), hits)
+    }
+
+    fn stall(s: &mut std::net::TcpStream) {
+        let _ = s.write_all(b"half");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    async fn download(name: &str, url: &str, count: usize) -> (Result<()>, usize) {
+        let dir = std::env::temp_dir().join(format!("kiln-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let list = (0..count).map(|n| Download::new(url, dir.join(n.to_string())).size(Some(8))).collect();
+        let quiet: ProgressFn = Arc::new(|_| {});
+        let res = tokio::time::timeout(Duration::from_secs(20), Http::new().fetch_all(list, "Libraries", &quiet)).await;
+        let saved = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        (res.expect("still waiting on a stalled download"), saved)
+    }
+
+    #[tokio::test]
+    async fn stalled_download_is_retried() {
+        let (url, hits) = host(|n, s| match n {
+            0 => stall(s),
+            _ => s.write_all(b"complete").unwrap(),
+        });
+
+        let (res, saved) = download("stall-once", &url, 1).await;
+        res.unwrap();
+        assert_eq!((saved, hits.load(Ordering::Relaxed)), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn dead_connection_fails_the_install() {
+        let (url, hits) = host(|_, s| stall(s));
+
+        let (res, saved) = download("stall-all", &url, 500).await;
+        assert!(timed_out(&res.unwrap_err()));
+        assert_eq!(saved, 0);
+        assert!(hits.load(Ordering::Relaxed) <= PARALLEL * RETRIES * 2);
+    }
+
+    #[tokio::test]
+    async fn slow_download_is_left_alone() {
+        let (url, hits) = host(|_, s| {
+            for b in b"complete" {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = s.write_all(&[*b]);
+            }
+        });
+
+        let (res, saved) = download("slow", &url, 1).await;
+        res.unwrap();
+        assert_eq!((saved, hits.load(Ordering::Relaxed)), (1, 1));
+    }
 }
