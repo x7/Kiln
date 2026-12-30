@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use tokio::fs;
 
 use crate::instance::{self, Instance, Loader, PackFile};
@@ -11,7 +12,7 @@ use crate::modfiles::OFF;
 use crate::net::Download;
 use crate::{Launcher, Progress, ProgressFn};
 
-const MODRINTH: &str = "https://api.modrinth.com/v2";
+pub const MODRINTH: &str = "https://api.modrinth.com/v2";
 
 pub const BOOST_MODS: &[(&str, &str, &str)] = &[
     ("sodium", "Sodium", "Modern rendering engine"),
@@ -25,7 +26,14 @@ pub const BOOST_MODS: &[(&str, &str, &str)] = &[
 
 #[derive(Deserialize)]
 struct MrVersion {
+    id: String,
     project_id: String,
+    #[serde(default)]
+    date_published: String,
+    #[serde(default)]
+    game_versions: Vec<String>,
+    #[serde(default)]
+    loaders: Vec<String>,
     files: Vec<MrFile>,
     #[serde(default)]
     dependencies: Vec<MrDep>,
@@ -46,14 +54,21 @@ struct MrHashes {
     sha1: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct MrDep {
     project_id: Option<String>,
+    #[serde(default)]
+    version_id: Option<String>,
     dependency_type: String,
 }
 
+struct Pick {
+    ver: MrVersion,
+    exact: bool,
+}
+
 impl MrVersion {
-    fn primary_file(&self) -> Option<PackFile> {
+    fn primary_file(&self, needs: Vec<String>) -> Option<PackFile> {
         let f = self.files.iter().find(|f| f.primary).or(self.files.first())?;
 
         Some(PackFile {
@@ -62,15 +77,16 @@ impl MrVersion {
             url: f.url.clone(),
             sha1: f.hashes.sha1.clone(),
             size: f.size,
-            needs: self.required().collect(),
+            needs,
         })
     }
 
-    fn required(&self) -> impl Iterator<Item = String> + '_ {
-        self.dependencies
-            .iter()
-            .filter(|d| d.dependency_type == "required")
-            .filter_map(|d| d.project_id.clone())
+    fn required(&self) -> impl Iterator<Item = &MrDep> {
+        self.dependencies.iter().filter(|d| d.dependency_type == "required")
+    }
+
+    fn fits(&self, game: &str, loaders: &[&str]) -> bool {
+        self.game_versions.iter().any(|v| v == game) && self.loaders.iter().any(|x| loaders.contains(&x.as_str()))
     }
 }
 
@@ -187,29 +203,59 @@ async fn save_boost(l: &Launcher, inst: &Instance) -> Result<()> {
     Ok(())
 }
 
-async fn resolve(l: &Launcher, mut queue: Vec<String>, game: &str, loaders: &[&str]) -> Result<Vec<PackFile>> {
+async fn resolve(l: &Launcher, roots: Vec<String>, game: &str, loaders: &[&str]) -> Result<Vec<PackFile>> {
+    let root = |project| MrDep { project_id: Some(project), version_id: None, dependency_type: String::new() };
+    let mut queue: Vec<MrDep> = roots.into_iter().map(root).collect();
     let mut seen = HashSet::new();
-    let mut ret = Vec::new();
+    let mut picks: Vec<Pick> = Vec::new();
 
-    while let Some(project) = queue.pop() {
-        if !seen.insert(project.clone()) {
+    while let Some(dep) = queue.pop() {
+        if !seen.insert((dep.project_id.clone(), dep.version_id.clone())) {
             continue;
         }
 
-        let ver = match latest_version(l, &project, game, loaders).await? {
-            Some(v) => v,
-            None => continue,
+        let Some(pick) = pick_version(l, &dep, game, loaders, &picks).await? else {
+            continue;
         };
 
-        if !seen.insert(ver.project_id.clone()) && ver.project_id != project {
-            continue;
+        let old = picks.iter().position(|p| p.ver.project_id == pick.ver.project_id);
+        if let Some(i) = old {
+            let newer = pick.ver.date_published > picks[i].ver.date_published;
+            if !pick.exact || (picks[i].exact && !newer) {
+                continue;
+            }
+
+            picks.remove(i);
         }
 
-        queue.extend(ver.required());
-        ret.extend(ver.primary_file().filter(|f| safe_name(&f.file)));
+        queue.extend(pick.ver.required().cloned());
+        picks.push(pick);
     }
 
-    Ok(ret)
+    let project_of = |dep: &MrDep| {
+        let exact = picks.iter().find(|p| dep.version_id.as_ref() == Some(&p.ver.id));
+        dep.project_id.clone().or(exact.map(|p| p.ver.project_id.clone()))
+    };
+    let files = picks.iter().filter_map(|p| p.ver.primary_file(p.ver.required().filter_map(project_of).collect()));
+
+    Ok(files.filter(|f| safe_name(&f.file)).collect())
+}
+
+async fn pick_version(l: &Launcher, dep: &MrDep, game: &str, loaders: &[&str], picks: &[Pick]) -> Result<Option<Pick>> {
+    if let Some(id) = &dep.version_id {
+        let ver = modrinth::<MrVersion>(l, &format!("{}/version/{id}", l.modrinth)).await?;
+        if let Some(ver) = ver.filter(|v| v.fits(game, loaders)) {
+            return Ok(Some(Pick { ver, exact: true }));
+        }
+    }
+
+    let project = match &dep.project_id {
+        Some(p) if picks.iter().all(|k| k.ver.project_id != *p) => p,
+        _ => return Ok(None),
+    };
+    let ver = latest_version(l, project, game, loaders).await?;
+
+    Ok(ver.map(|ver| Pick { ver, exact: false }))
 }
 
 fn json_list(items: &[&str]) -> String {
@@ -218,14 +264,18 @@ fn json_list(items: &[&str]) -> String {
 
 async fn latest_version(l: &Launcher, project: &str, game: &str, loaders: &[&str]) -> Result<Option<MrVersion>> {
     let params = [("loaders", json_list(loaders)), ("game_versions", json_list(&[game]))];
-    let url = reqwest::Url::parse_with_params(&format!("{MODRINTH}/project/{project}/version"), &params)?;
-    let list: Vec<MrVersion> = match l.http.json(url.as_str()).await {
-        Ok(v) => v,
-        Err(e) if is_missing(&e) => return Ok(None),
-        Err(e) => return Err(e).context("Couldn't get mods from Modrinth"),
-    };
+    let url = reqwest::Url::parse_with_params(&format!("{}/project/{project}/version", l.modrinth), &params)?;
+    let list: Option<Vec<MrVersion>> = modrinth(l, url.as_str()).await?;
 
-    Ok(list.into_iter().next())
+    Ok(list.and_then(|v| v.into_iter().next()))
+}
+
+async fn modrinth<T: DeserializeOwned>(l: &Launcher, url: &str) -> Result<Option<T>> {
+    match l.http.json(url).await {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_missing(&e) => Ok(None),
+        Err(e) => Err(e).context("Couldn't get mods from Modrinth"),
+    }
 }
 
 fn is_missing(e: &anyhow::Error) -> bool {
@@ -267,7 +317,7 @@ pub async fn search(l: &Launcher, query: &str, inst: &Instance) -> Result<Vec<Hi
         false => "relevance",
     };
     let params = [("query", query.trim()), ("facets", facets.as_str()), ("limit", "30"), ("index", index)];
-    let url = reqwest::Url::parse_with_params(&format!("{MODRINTH}/search"), &params)?;
+    let url = reqwest::Url::parse_with_params(&format!("{}/search", l.modrinth), &params)?;
     let res: SearchRes = l.http.json(url.as_str()).await?;
 
     Ok(res.hits)
@@ -391,6 +441,97 @@ mod tests {
         });
 
         format!("http://{addr}/mod.jar")
+    }
+
+    fn fake_modrinth(answers: fn(&str) -> Option<serde_json::Value>) -> String {
+        let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = host.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in host.incoming().flatten() {
+                let mut buf = [0; 4096];
+                let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = head.split([' ', '?']).nth(1).unwrap_or_default();
+                let (status, body) = match answers(path) {
+                    _ if path.ends_with(".jar") => ("200 OK", "jar".to_string()),
+                    Some(v) => ("200 OK", v.to_string().replace("HOST", &format!("http://{addr}"))),
+                    None => ("404 Not Found", String::new()),
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = std::io::Write::write_all(&mut s, (head + &body).as_bytes());
+            }
+        });
+
+        format!("http://{addr}")
+    }
+
+    fn release(project: &str, number: &str, date: &str, needs: &[(Option<&str>, Option<&str>)]) -> serde_json::Value {
+        let file = format!("{project}-{number}.jar");
+        let needs = needs.iter().map(|(p, v)| serde_json::json!({"project_id": p, "version_id": v, "dependency_type": "required"}));
+
+        serde_json::json!({
+            "id": format!("{project}-{number}"),
+            "project_id": project,
+            "date_published": date,
+            "game_versions": [if number.starts_with("0.4") { "1.20.1" } else { "1.21.1" }],
+            "loaders": ["fabric"],
+            "files": [{"url": format!("HOST/{file}"), "filename": file, "primary": true, "hashes": {}, "size": 3}],
+            "dependencies": needs.collect::<Vec<_>>(),
+        })
+    }
+
+    fn catalog(path: &str) -> Option<serde_json::Value> {
+        let sodium = |n: &str, date: &str| release("sodium", n, date, &[]);
+        let one = |v: serde_json::Value| Some(serde_json::json!([v]));
+
+        match path {
+            "/project/sodium/version" => Some(serde_json::json!([sodium("0.8.15", "2026-12-13"), sodium("0.6.13", "2025-04-01")])),
+            "/version/sodium-0.6.13" => Some(sodium("0.6.13", "2025-04-01")),
+            "/version/sodium-0.6.0" => Some(sodium("0.6.0", "2024-11-01")),
+            "/version/sodium-0.4.0" => Some(sodium("0.4.0", "2023-01-01")),
+            "/project/iris/version" => one(release("iris", "1.8", "2025-05-01", &[(Some("sodium"), Some("sodium-0.6.13"))])),
+            "/project/unnamed/version" => one(release("unnamed", "1", "2025-05-01", &[(None, Some("sodium-0.6.13"))])),
+            "/project/addon/version" => one(release("addon", "1", "2025-06-01", &[(Some("iris"), None), (Some("sodium"), None)])),
+            "/project/addon2/version" => one(release("addon2", "1", "2025-06-01", &[(Some("sodium"), None), (Some("iris"), None)])),
+            "/project/older/version" => one(release("older", "1", "2025-06-01", &[(Some("iris"), None), (Some("sodium"), Some("sodium-0.6.0"))])),
+            "/project/wrong-game/version" => one(release("wrong-game", "1", "2025-06-01", &[(Some("sodium"), Some("sodium-0.4.0"))])),
+            "/project/gone/version" => one(release("gone", "1", "2025-06-01", &[(Some("sodium"), Some("sodium-9"))])),
+            "/project/plain/version" => one(release("plain", "1", "2025-06-01", &[(Some("sodium"), None)])),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mods_get_the_versions_they_ask_for() {
+        let root = std::env::temp_dir().join(format!("kiln-test-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let l = Launcher { paths: Paths { root: root.clone() }, modrinth: fake_modrinth(catalog), ..Launcher::new() };
+        let quiet: ProgressFn = Arc::new(|_| {});
+        let cases: [(&str, &[&str]); 8] = [
+            ("iris", &["iris-1.8.jar", "sodium-0.6.13.jar"]),
+            ("unnamed", &["sodium-0.6.13.jar", "unnamed-1.jar"]),
+            ("addon", &["addon-1.jar", "iris-1.8.jar", "sodium-0.6.13.jar"]),
+            ("addon2", &["addon2-1.jar", "iris-1.8.jar", "sodium-0.6.13.jar"]),
+            ("older", &["iris-1.8.jar", "older-1.jar", "sodium-0.6.13.jar"]),
+            ("wrong-game", &["sodium-0.8.15.jar", "wrong-game-1.jar"]),
+            ("gone", &["gone-1.jar", "sodium-0.8.15.jar"]),
+            ("plain", &["plain-1.jar", "sodium-0.8.15.jar"]),
+        ];
+
+        let mut wrong = Vec::new();
+        for (project, want) in cases {
+            let inst = instance::create(&l.paths, boosted()).await.unwrap();
+            install(&l, &inst, project, &quiet).await.unwrap();
+            let dir = std::fs::read_dir(l.paths.game_dir(&inst.id).join("mods")).unwrap();
+            let mut got: Vec<String> = dir.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            got.sort();
+            if got != want {
+                wrong.push(format!("{project}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

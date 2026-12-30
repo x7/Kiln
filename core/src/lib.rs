@@ -58,6 +58,7 @@ pub type ProgressFn = Arc<dyn Fn(Progress) + Send + Sync>;
 pub struct Launcher {
     pub paths: Paths,
     pub http: Http,
+    pub modrinth: String,
     manifest: Mutex<Option<Arc<Manifest>>>,
 }
 
@@ -66,6 +67,7 @@ impl Launcher {
         Self {
             paths: Paths::new(),
             http: Http::new(),
+            modrinth: mods::MODRINTH.to_string(),
             manifest: Mutex::new(None),
         }
     }
