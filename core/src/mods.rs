@@ -29,6 +29,8 @@ struct MrVersion {
     id: String,
     project_id: String,
     #[serde(default)]
+    version_type: String,
+    #[serde(default)]
     date_published: String,
     #[serde(default)]
     game_versions: Vec<String>,
@@ -83,6 +85,14 @@ impl MrVersion {
 
     fn required(&self) -> impl Iterator<Item = &MrDep> {
         self.dependencies.iter().filter(|d| d.dependency_type == "required")
+    }
+
+    fn unfinished(&self) -> u8 {
+        match self.version_type.as_str() {
+            "alpha" => 2,
+            "beta" => 1,
+            _ => 0,
+        }
     }
 
     fn fits(&self, game: &str, loaders: &[&str]) -> bool {
@@ -267,7 +277,7 @@ async fn latest_version(l: &Launcher, project: &str, game: &str, loaders: &[&str
     let url = reqwest::Url::parse_with_params(&format!("{}/project/{project}/version", l.modrinth), &params)?;
     let list: Option<Vec<MrVersion>> = modrinth(l, url.as_str()).await?;
 
-    Ok(list.and_then(|v| v.into_iter().next()))
+    Ok(list.and_then(|v| v.into_iter().min_by_key(MrVersion::unfinished)))
 }
 
 async fn modrinth<T: DeserializeOwned>(l: &Launcher, url: &str) -> Result<Option<T>> {
@@ -480,6 +490,19 @@ mod tests {
         })
     }
 
+    fn channels(project: &str, newest_first: &[&str]) -> Option<serde_json::Value> {
+        let count = newest_first.len();
+        let list = newest_first.iter().enumerate().map(|(i, channel)| {
+            let n = count - i;
+            let mut v = release(project, &format!("{n}-{channel}"), &format!("2026-01-0{n}"), &[]);
+            v["version_type"] = serde_json::json!(channel);
+
+            v
+        });
+
+        Some(list.collect())
+    }
+
     fn catalog(path: &str) -> Option<serde_json::Value> {
         let sodium = |n: &str, date: &str| release("sodium", n, date, &[]);
         let one = |v: serde_json::Value| Some(serde_json::json!([v]));
@@ -497,6 +520,12 @@ mod tests {
             "/project/wrong-game/version" => one(release("wrong-game", "1", "2025-06-01", &[(Some("sodium"), Some("sodium-0.4.0"))])),
             "/project/gone/version" => one(release("gone", "1", "2025-06-01", &[(Some("sodium"), Some("sodium-9"))])),
             "/project/plain/version" => one(release("plain", "1", "2025-06-01", &[(Some("sodium"), None)])),
+            "/project/finished/version" => channels("finished", &["alpha", "beta", "release", "release"]),
+            "/project/untested/version" => channels("untested", &["alpha", "beta", "beta"]),
+            "/project/early/version" => channels("early", &["alpha", "alpha"]),
+            "/project/needs-finished/version" => one(release("needs-finished", "1", "2025-06-01", &[(Some("finished"), None)])),
+            "/project/wants-beta/version" => one(release("wants-beta", "1", "2025-06-01", &[(Some("finished"), Some("finished-3-beta"))])),
+            "/version/finished-3-beta" => Some(release("finished", "3-beta", "2026-01-03", &[])),
             _ => None,
         }
     }
@@ -507,7 +536,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let l = Launcher { paths: Paths { root: root.clone() }, modrinth: fake_modrinth(catalog), ..Launcher::new() };
         let quiet: ProgressFn = Arc::new(|_| {});
-        let cases: [(&str, &[&str]); 8] = [
+        let cases: [(&str, &[&str]); 13] = [
             ("iris", &["iris-1.8.jar", "sodium-0.6.13.jar"]),
             ("unnamed", &["sodium-0.6.13.jar", "unnamed-1.jar"]),
             ("addon", &["addon-1.jar", "iris-1.8.jar", "sodium-0.6.13.jar"]),
@@ -516,6 +545,11 @@ mod tests {
             ("wrong-game", &["sodium-0.8.15.jar", "wrong-game-1.jar"]),
             ("gone", &["gone-1.jar", "sodium-0.8.15.jar"]),
             ("plain", &["plain-1.jar", "sodium-0.8.15.jar"]),
+            ("finished", &["finished-2-release.jar"]),
+            ("untested", &["untested-2-beta.jar"]),
+            ("early", &["early-2-alpha.jar"]),
+            ("needs-finished", &["finished-2-release.jar", "needs-finished-1.jar"]),
+            ("wants-beta", &["finished-3-beta.jar", "wants-beta-1.jar"]),
         ];
 
         let mut wrong = Vec::new();
