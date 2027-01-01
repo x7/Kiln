@@ -3,7 +3,7 @@ use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
-use crate::store;
+use crate::{settings, store};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,4 +69,67 @@ pub async fn upsert(paths: &Paths, acc: Account) -> Result<()> {
     }
 
     save(paths, &list).await
+}
+
+pub async fn remove(paths: &Paths, id: &str) -> Result<()> {
+    let mut list = load(paths).await;
+    list.retain(|a| a.id != id);
+    save(paths, &list).await?;
+
+    let mut s = settings::load(paths).await;
+    if list.iter().any(|a| Some(&a.id) == s.selected_account.as_ref()) {
+        return Ok(());
+    }
+
+    s.selected_account = list.first().map(|a| a.id.clone());
+
+    settings::save(paths, &s).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn removing_an_account_keeps_the_one_in_use() {
+        let root = std::env::temp_dir().join(format!("kiln-test-accounts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths { root: root.clone() };
+        let names = ["First", "Second", "Third"];
+        let all: Vec<Account> = names.iter().map(|n| offline(n).unwrap()).collect();
+
+        let cases = [
+            ("Second", "Third", "Second"),
+            ("Second", "First", "Second"),
+            ("Third", "First", "Third"),
+            ("Third", "Second", "Third"),
+            ("First", "Third", "First"),
+            ("Second", "Second", "First"),
+            ("First", "First", "Second"),
+        ];
+        let mut wrong = Vec::new();
+        for (used, removed, want) in cases {
+            let id = |name: &str| all.iter().find(|a| a.name == name).unwrap().id.clone();
+            save(&paths, &all).await.unwrap();
+            let s = settings::Settings { selected_account: Some(id(used)), ..Default::default() };
+            settings::save(&paths, &s).await.unwrap();
+
+            remove(&paths, &id(removed)).await.unwrap();
+            let left = load(&paths).await;
+            assert_eq!(left.len(), 2);
+            assert!(left.iter().all(|a| a.name != removed));
+            let now = settings::load(&paths).await.selected_account;
+            if now != Some(id(want)) {
+                wrong.push((used, removed));
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {} wrong: {wrong:?}", wrong.len(), cases.len());
+
+        remove(&paths, &all[0].id).await.unwrap();
+        remove(&paths, &all[2].id).await.unwrap();
+        remove(&paths, &all[1].id).await.unwrap();
+        assert_eq!(settings::load(&paths).await.selected_account, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

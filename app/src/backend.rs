@@ -241,12 +241,7 @@ pub async fn select_account(id: String) -> Res<()> {
 }
 
 pub async fn remove_account(id: String) -> Res<()> {
-    let l = launcher();
-    let mut list = account::load(&l.paths).await;
-    list.retain(|a| a.id != id);
-    account::save(&l.paths, &list).await.map_err(err)?;
-
-    set_account(&l, list.first().map(|a| a.id.clone())).await
+    account::remove(&launcher().paths, &id).await.map_err(err)
 }
 
 async fn set_account(l: &Launcher, id: Option<String>) -> Res<()> {
